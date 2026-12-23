@@ -11,7 +11,9 @@ See every player's rank, win rate, recent form and KDA on the loading screen, wi
 ![Size](https://img.shields.io/badge/exe-~30%20KB-2ecc71)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
-![LoL Scout - example lobby](docs/lobby-example.png)
+![LoL Scout - my last game](docs/last-game.png)
+
+<sub>Real screenshot from my last ranked game (I'm Hanako#001, the Alistar). Other players' names are hidden.</sub>
 
 </div>
 
@@ -34,13 +36,19 @@ I play League on an old laptop with 8 GB of RAM. OP.GG, Porofessor, Blitz and th
 | 🧙 **Champion experience** | How many recent games each player has on the champion they're playing, and their win rate on it |
 | ⚖️ **Team average** | Average rank of your team vs the enemy team |
 | 🖼️ **Champion icons** | Loaded straight from the local client, so nothing is downloaded |
+| 🎯 **Your lane** | The enemies in your lane get an orange outline (as a support: their ADC + support) |
+| 👥 **Duo detection** | Players on the same team who played 2+ of their last 20 games together get a matching **DUO** tag |
+| 🔥 **Tags** | **HOT** (won last 3), **TILT** (lost last 3), **OTP** (10+ of last 20 games on that champion), **NEW** (hasn't played it recently) |
+| ✨ **Summoner spells** | Flash, Exhaust, Cleanse, Heal… next to every champion |
+| 🧭 **Roles** | TOP / JGL / MID / ADC / SUP, sorted in lane order when the client knows them |
+| 📅 **Your day** | Your wins and losses today, in the footer |
 | 🫥 **Tray app** | Lives in the system tray as a small blue **S**. Left-click to toggle, right-click to exit |
 
-### Real data from my account
+### Every feature at once (example lobby)
 
-![LoL Scout - my account](docs/my-account.png)
+![LoL Scout - example lobby](docs/lobby-example.png)
 
-*Hanako#001, Diamond IV EUW. Come say hi.* 👋
+<sub>Made-up players for illustration. That's me as the Alistar support: Hanako#001, Diamond IV EUW. Come say hi. 👋</sub>
 
 ## Install
 
@@ -88,14 +96,35 @@ Custom-drawn WinForms window (no WebView, no browser)
 powershell -ExecutionPolicy Bypass -File .\tools\PC-Check.ps1
 ```
 
-## Fair play
+## Is it safe? Will I get banned?
 
-LoL Scout only shows information Riot already makes visible once the game is loading (names, ranks, match history). It does **not** reveal hidden names in champion select, doesn't read or modify game memory, and doesn't automate anything. It only reads the same local client APIs that the official client and approved companion apps use.
+Short answer: **the risk is very low, the same as using Blitz, Porofessor or Mobalytics, but nobody outside Riot can promise 0%.**
+
+LoL Scout uses two local interfaces:
+
+| Interface | Status |
+|---|---|
+| **Live Client Data API** (`127.0.0.1:2999`) | Official and documented by Riot for third-party tools |
+| **League Client API "LCU"** (`127.0.0.1:<port>`) | The interface the client uses internally. Not officially supported, but Riot has tolerated tools using it for years. Blitz, Porofessor, Mobalytics, U.GG and Deceive are all built on it |
+
+What gets accounts banned, and what LoL Scout **never** does:
+
+- ❌ reading or modifying the game's memory, or injecting code
+- ❌ automating gameplay or the client (auto-accept, scripts, macros)
+- ❌ revealing hidden information: champion-select names in ranked, or enemy spell / jungle timers
+- ❌ spamming Riot's servers (lookups are limited to 3 at a time)
+
+LoL Scout only **reads** information you can already see on the loading screen or on a player's profile in the client. It doesn't touch the game process, so Vanguard has nothing to object to.
+
+> ⚠️ LoL Scout is an unofficial fan project and isn't endorsed by Riot Games. Riot can change its policies at any time. **Use it at your own risk.**
 
 ## Roadmap
 
+- [x] Premade / duo detection
+- [x] Summoner spells, roles, lane highlight, HOT / TILT / OTP / NEW tags
+- [ ] Profile browser outside of games (your profile, recent games, click through to other players)
+- [ ] Build suggestions based on both team comps
 - [ ] Main role and champion pool per player
-- [ ] Premade / duo detection
 - [ ] Custom League install path
 - [ ] Settings for hotkey, position and opacity
 - [ ] Pre-built release `.exe`

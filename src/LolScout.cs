@@ -18,6 +18,20 @@ using System.Web.Script.Serialization;
 
 namespace LolScout
 {
+    static class Log
+    {
+        static readonly string file = Path.Combine(Path.GetTempPath(), "LolScout.log");
+        public static void W(string msg)
+        {
+            try
+            {
+                var fi = new FileInfo(file); if (fi.Exists && fi.Length > 200000) fi.Delete();
+                File.AppendAllText(file, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + msg + Environment.NewLine);
+            }
+            catch { }
+        }
+    }
+
     static class J
     {
         static readonly JavaScriptSerializer js = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
@@ -71,11 +85,53 @@ namespace LolScout
         public int ChampGames, ChampWins, Games;
         public double K, D, A;
         public Image Icon;
+        public string Position = "";              // TOP / JUNGLE / MIDDLE / BOTTOM / UTILITY (when the client knows it)
+        public int Spell1, Spell2;                // summoner spell ids
+        public HashSet<long> GameIds = new HashSet<long>();
+        public int DuoGroup;                      // >0 = played several recent games with someone in this lobby
+        public int TodayW, TodayL;
+        public bool Highlight;                    // enemy in your lane
+
+        public List<string> Tags()
+        {
+            var t = new List<string>();
+            if (DuoGroup > 0) t.Add("DUO");
+            if (Loaded && ChampGames >= 10) t.Add("OTP");
+            else if (Loaded && Games >= 5 && ChampId > 0 && ChampGames == 0) t.Add("NEW");
+            if (Recent.Count >= 3 && Recent.Take(3).All(x => x)) t.Add("HOT");
+            else if (Recent.Count >= 3 && Recent.Take(3).All(x => !x)) t.Add("TILT");
+            return t.Take(2).ToList();
+        }
+        public static string Lane(string pos) { return (pos == "BOTTOM" || pos == "UTILITY") ? "BOT" : pos; }
+        public static string RoleShort(string pos)
+        {
+            switch (pos) { case "TOP": return "TOP"; case "JUNGLE": return "JGL"; case "MIDDLE": return "MID"; case "BOTTOM": return "ADC"; case "UTILITY": return "SUP"; default: return ""; }
+        }
     }
 
     static class Scout
     {
         public static Dictionary<int, string> Champs = new Dictionary<int, string>();
+        public static Dictionary<int, string> SpellPath = new Dictionary<int, string>();
+        public static Dictionary<string, int> SpellByName = new Dictionary<string, int>();
+        static readonly Dictionary<int, Image> spellIcons = new Dictionary<int, Image>();
+
+        public static Image SpellIcon(Lcu lcu, int id)
+        {
+            lock (spellIcons)
+            {
+                Image img;
+                if (spellIcons.TryGetValue(id, out img)) return img;
+                string path;
+                if (lcu != null && SpellPath.TryGetValue(id, out path))
+                {
+                    var b = lcu.Bytes(path);
+                    if (b != null) using (var ms = new MemoryStream(b)) using (var raw = Image.FromStream(ms)) img = new Bitmap(raw, 22, 22);
+                }
+                spellIcons[id] = img;
+                return img;
+            }
+        }
 
         public static void LoadChamps(Lcu lcu)
         {
@@ -83,6 +139,11 @@ namespace LolScout
             foreach (var c in J.A(lcu.Json("/lol-game-data/assets/v1/champion-summary.json")))
             {
                 int id = J.I(J.G(c, "id")); if (id > 0) Champs[id] = J.S(J.G(c, "name"));
+            }
+            foreach (var c in J.A(lcu.Json("/lol-game-data/assets/v1/summoner-spells.json")))
+            {
+                int id = J.I(J.G(c, "id")); string ip = J.S(J.G(c, "iconPath"));
+                if (id > 0 && ip != "") { SpellPath[id] = ip; SpellByName[J.S(J.G(c, "name"))] = id; }
             }
         }
 
@@ -107,6 +168,9 @@ namespace LolScout
                     if (p.ChampId == 0)
                         foreach (var s in sel)
                             if (J.S(J.G(s, "puuid")) == p.Puuid) p.ChampId = J.I(J.G(s, "championId"));
+                    foreach (var s in sel)
+                        if (J.S(J.G(s, "puuid")) == p.Puuid) { p.Spell1 = J.I(J.G(s, "spell1Id")); p.Spell2 = J.I(J.G(s, "spell2Id")); }
+                    p.Position = J.S(J.G(e, "selectedPosition")).ToUpper(); if (p.Position == "NONE" || p.Position == "INVALID") p.Position = "";
                     p.Name = J.S(J.G(e, "gameName")); p.Tag = J.S(J.G(e, "tagLine"));
                     if (p.Name == "") p.Name = J.S(J.G(e, "riotIdGameName"));
                     if (p.Name == "") p.Name = J.S(J.G(e, "summonerName"));
@@ -126,6 +190,10 @@ namespace LolScout
                         Team = J.S(J.G(e, "team")) == "ORDER" ? 0 : 1, Champ = J.S(J.G(e, "championName"))
                     };
                     if (p.Name == "") { var rid = J.S(J.G(e, "riotId")).Split('#'); p.Name = rid[0]; if (rid.Length > 1) p.Tag = rid[1]; }
+                    p.Position = J.S(J.G(e, "position")).ToUpper(); if (p.Position == "NONE") p.Position = "";
+                    var ss = J.G(e, "summonerSpells"); int sid;
+                    if (SpellByName.TryGetValue(J.S(J.G(J.G(ss, "summonerSpellOne"), "displayName")), out sid)) p.Spell1 = sid;
+                    if (SpellByName.TryGetValue(J.S(J.G(J.G(ss, "summonerSpellTwo"), "displayName")), out sid)) p.Spell2 = sid;
                     var a = lcu.Json("/lol-summoner/v1/alias/lookup?gameName=" + Uri.EscapeDataString(p.Name) + "&tagLine=" + Uri.EscapeDataString(p.Tag));
                     p.Puuid = J.S(J.G(a, "puuid"));
                     foreach (var kv in Champs) if (kv.Value == p.Champ) p.ChampId = kv.Key;
@@ -133,20 +201,47 @@ namespace LolScout
                 }
                 if (gameId == 0 && list.Count > 0) gameId = 1;
             }
-            int myTeam = 0;
-            foreach (var p in list) if (p.Puuid != "" && p.Puuid == myPuuid) { p.Me = true; myTeam = p.Team; }
+            int myTeam = 0; string myLane = "";
+            foreach (var p in list) if (p.Puuid != "" && p.Puuid == myPuuid) { p.Me = true; myTeam = p.Team; myLane = Player.Lane(p.Position); }
             foreach (var p in list)
             {
                 p.Ally = p.Team == myTeam;
+                p.Highlight = !p.Ally && myLane != "" && Player.Lane(p.Position) == myLane;
                 if (p.Champ == "" && Champs.ContainsKey(p.ChampId)) p.Champ = Champs[p.ChampId];
             }
+            // Sort Top > Jungle > Mid > ADC > Support when roles are known
+            string[] order = { "TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY" };
+            if (list.All(p => p.Position != ""))
+                list = list.OrderBy(p => p.Team).ThenBy(p => Array.IndexOf(order, p.Position)).ToList();
             return list;
         }
 
+        // Players who share 2+ of their last 20 games and are on the same team = probably a duo.
+        public static void FindDuos(List<Player> players)
+        {
+            int group = 0;
+            for (int i = 0; i < players.Count; i++)
+                for (int j = i + 1; j < players.Count; j++)
+                {
+                    var a = players[i]; var b = players[j];
+                    if (a.Team != b.Team || a.GameIds.Count == 0 || b.GameIds.Count == 0) continue;
+                    if (a.GameIds.Count(id => b.GameIds.Contains(id)) < 2) continue;
+                    if (a.DuoGroup == 0 && b.DuoGroup == 0) { group++; a.DuoGroup = b.DuoGroup = group; }
+                    else if (a.DuoGroup == 0) a.DuoGroup = b.DuoGroup;
+                    else if (b.DuoGroup == 0) b.DuoGroup = a.DuoGroup;
+                }
+        }
+
+        // The client forwards history/rank lookups to Riot, which throttles bursts: at most 3 players at a time.
+        static readonly SemaphoreSlim gate = new SemaphoreSlim(3);
+
         public static void Fill(Lcu lcu, Player p)
         {
+            gate.Wait();
             try
             {
+                if (p.Spell1 > 0) SpellIcon(lcu, p.Spell1);
+                if (p.Spell2 > 0) SpellIcon(lcu, p.Spell2);
                 if (p.Puuid != "" && (p.Name == "" || p.Tag == ""))
                 {
                     var s = lcu.Json("/lol-summoner/v2/summoners/puuid/" + p.Puuid);
@@ -170,12 +265,19 @@ namespace LolScout
                 p.Div = J.S(J.G(q, "division")); if (p.Div == "NA") p.Div = "";
                 p.LP = J.I(J.G(q, "leaguePoints")); p.W = J.I(J.G(q, "wins")); p.L = J.I(J.G(q, "losses"));
 
-                var games = J.A(J.G(J.G(lcu.Json("/lol-match-history/v1/products/lol/" + p.Puuid + "/matches?begIndex=0&endIndex=19"), "games"), "games"))
+                object mh = null;
+                for (int tries = 0; tries < 3 && mh == null; tries++)
+                {
+                    if (tries > 0) Thread.Sleep(1500 * tries);
+                    mh = lcu.Json("/lol-match-history/v1/products/lol/" + p.Puuid + "/matches?begIndex=0&endIndex=19");
+                }
+                var games = J.A(J.G(J.G(mh, "games"), "games"))
                     .OrderByDescending(g => J.L(J.G(g, "gameCreation"))).ToList();
                 double k = 0, d = 0, a = 0;
                 foreach (var g in games)
                 {
                     if (J.I(J.G(g, "gameDuration")) < 300) continue; // skip remakes
+                    p.GameIds.Add(J.L(J.G(g, "gameId")));
                     var part = J.A(J.G(g, "participants")).FirstOrDefault();
                     var st = J.G(part, "stats");
                     bool win = J.S(J.G(st, "win")) == "True";
@@ -183,11 +285,13 @@ namespace LolScout
                     p.Games++;
                     k += J.I(J.G(st, "kills")); d += J.I(J.G(st, "deaths")); a += J.I(J.G(st, "assists"));
                     if (J.I(J.G(part, "championId")) == p.ChampId) { p.ChampGames++; if (win) p.ChampWins++; }
+                    var day = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(J.L(J.G(g, "gameCreation"))).ToLocalTime().Date;
+                    if (day == DateTime.Today) { if (win) p.TodayW++; else p.TodayL++; }
                 }
                 if (p.Games > 0) { p.K = k / p.Games; p.D = d / p.Games; p.A = a / p.Games; }
             }
             catch { }
-            finally { p.Loaded = true; }
+            finally { p.Loaded = true; gate.Release(); }
         }
     }
 
@@ -201,7 +305,7 @@ namespace LolScout
         static readonly Color Blue = Color.FromArgb(83, 131, 232), Red = Color.FromArgb(232, 64, 87), Win = Color.FromArgb(46, 204, 113);
         readonly Font fName = new Font("Segoe UI Semibold", 14f, GraphicsUnit.Pixel), fSmall = new Font("Segoe UI", 11.5f, GraphicsUnit.Pixel), fTiny = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel),
             fHead = new Font("Segoe UI Black", 13.5f, GraphicsUnit.Pixel), fRank = new Font("Segoe UI", 11f, FontStyle.Bold, GraphicsUnit.Pixel);
-        public const int W = 1180, H = 44 + 5 * 62 + 12 + 16;
+        public const int W = 1320, H = 44 + 5 * 62 + 12 + 16;
         static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
 
         public ScoutForm()
@@ -213,6 +317,14 @@ namespace LolScout
             Location = new Point(wa.Left + (wa.Width - W) / 2, wa.Top + 30);
             Click += delegate { Hide(); };
             Text = "LoL Scout";
+        }
+        [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        // Borderless games can be "topmost" themselves, so push the overlay above them every time it is shown.
+        public void ShowOnTop()
+        {
+            if (!Visible) Show();
+            SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040); // NOSIZE|NOMOVE|NOACTIVATE|SHOWWINDOW
+            Invalidate();
         }
         protected override bool ShowWithoutActivation { get { return true; } }
         protected override CreateParams CreateParams
@@ -255,7 +367,9 @@ namespace LolScout
             var allies = Players.Where(p => p.Ally).ToList(); var enemies = Players.Where(p => !p.Ally).ToList();
             DrawHeader(g, Pad, "YOUR TEAM", Blue, allies);
             DrawHeader(g, Pad * 2 + cw, "ENEMY TEAM", Red, enemies);
-            using (var b = new SolidBrush(Sub)) g.DrawString("LoL Scout  ·  " + Status + "  ·  Ctrl+Shift+Space show/hide  ·  click to close", fTiny, b, Pad, h - 18);
+            var me = Players.FirstOrDefault(p => p.Me);
+            string today = (me != null && me.Loaded && me.TodayW + me.TodayL > 0) ? "  ·  Your day: " + me.TodayW + "W " + me.TodayL + "L" : "";
+            using (var b = new SolidBrush(Sub)) g.DrawString("LoL Scout  ·  " + Status + today + "  ·  Ctrl+Shift+Space show/hide  ·  click to close", fTiny, b, Pad, h - 18);
             for (int i = 0; i < 5; i++)
             {
                 if (i < allies.Count) DrawRow(g, new Rectangle(Pad, HeadH + i * RowH, cw, RowH - 6), allies[i], Blue);
@@ -275,7 +389,11 @@ namespace LolScout
         }
         void DrawRow(Graphics g, Rectangle r, Player p, Color side)
         {
-            using (var path = Round(r, 8)) using (var b = new SolidBrush(p.Me ? CardMe : Card)) g.FillPath(b, path);
+            using (var path = Round(r, 8))
+            {
+                using (var b = new SolidBrush(p.Me ? CardMe : Card)) g.FillPath(b, path);
+                if (p.Highlight) using (var pen = new Pen(Color.FromArgb(255, 150, 50), 1.6f)) g.DrawPath(pen, path);
+            }
             using (var b = new SolidBrush(side)) g.FillRectangle(b, r.X, r.Y + 10, 3, r.Height - 20);
             // champion icon
             var ir = new Rectangle(r.X + 10, r.Y + 4, 48, 48);
@@ -284,17 +402,25 @@ namespace LolScout
                 using (var clip = Round(ir, 10)) { var st = g.Save(); g.SetClip(clip); g.DrawImage(p.Icon, ir); g.Restore(st); }
             }
             else using (var path = Round(ir, 10)) using (var b = new SolidBrush(Color.FromArgb(40, 44, 56))) g.FillPath(b, path);
+            // summoner spells
+            for (int s = 0; s < 2; s++)
+            {
+                var img = Scout.SpellIcon(null, s == 0 ? p.Spell1 : p.Spell2);
+                var sr = new Rectangle(r.X + 62, r.Y + 5 + s * 24, 22, 22);
+                if (img != null) using (var clip = Round(sr, 5)) { var st = g.Save(); g.SetClip(clip); g.DrawImage(img, sr); g.Restore(st); }
+            }
             // name + champion
-            int nx = r.X + 68;
+            int nx = r.X + 92;
             using (var tb = new SolidBrush(Txt)) using (var sb = new SolidBrush(Sub))
             {
                 var fmt = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
                 string nm = p.Name == "" ? "?" : p.Name;
                 var nsz = g.MeasureString(nm, fName);
-                float nw = Math.Min(nsz.Width, 130);
-                g.DrawString(nm, fName, tb, new RectangleF(nx, r.Y + 6, 130, 22), fmt);
-                if (p.Tag != "") g.DrawString("#" + p.Tag, fSmall, sb, new RectangleF(nx + nw + 2, r.Y + 8, 168 - nw - 2, 18), fmt);
-                string line2 = p.Champ;
+                float nw = Math.Min(nsz.Width, 120);
+                g.DrawString(nm, fName, tb, new RectangleF(nx, r.Y + 6, 120, 22), fmt);
+                if (p.Tag != "") g.DrawString("#" + p.Tag, fSmall, sb, new RectangleF(nx + nw + 2, r.Y + 8, 166 - nw - 2, 18), fmt);
+                string role = Player.RoleShort(p.Position);
+                string line2 = (role != "" ? role + " · " : "") + p.Champ;
                 g.DrawString(line2, fSmall, sb, nx, r.Y + 30);
                 if (p.ChampGames > 0)
                 {
@@ -306,7 +432,7 @@ namespace LolScout
             }
             if (!p.Loaded) { using (var sb = new SolidBrush(Sub)) g.DrawString("loading…", fSmall, sb, r.X + 300, r.Y + 20); return; }
             // rank pill
-            int rx = r.X + 236;
+            int rx = r.X + 264;
             var pill = new Rectangle(rx, r.Y + 7, 124, 20);
             using (var path = Round(pill, 9)) using (var b = new SolidBrush(TierColor(p.Tier))) g.FillPath(b, path);
             string rank = p.Tier == "" ? "UNRANKED" : (p.Tier + (p.Div != "" ? " " + p.Div : ""));
@@ -317,13 +443,18 @@ namespace LolScout
             }
             if (p.Tier != "")
             {
-                int tot = p.W + p.L; int wr = tot > 0 ? 100 * p.W / tot : 0;
-                using (var sb = new SolidBrush(Sub)) g.DrawString(p.LP + " LP · " + p.W + "W " + p.L + "L", fSmall, sb, rx, r.Y + 31);
-                using (var wb = new SolidBrush(wr >= 50 ? Win : Red)) g.DrawString(wr + "%", fRank, wb, rx + 104, r.Y + 32);
+                if (p.L > 0)
+                {
+                    int tot = p.W + p.L; int wr = 100 * p.W / tot;
+                    using (var sb = new SolidBrush(Sub)) g.DrawString(p.LP + " LP · " + p.W + "W " + p.L + "L", fSmall, sb, rx, r.Y + 31);
+                    using (var wb = new SolidBrush(wr >= 50 ? Win : Red)) g.DrawString(wr + "%", fRank, wb, rx + 104, r.Y + 32);
+                }
+                else // Riot only shares wins (not losses) for other players
+                    using (var sb = new SolidBrush(Sub)) g.DrawString(p.LP + " LP · " + p.W + " wins", fSmall, sb, rx, r.Y + 31);
                 if (p.QueueNote != "") using (var sb = new SolidBrush(Sub)) g.DrawString(p.QueueNote, fTiny, sb, rx + 128, r.Y + 11);
             }
             // last 10 games + KDA
-            int dx = r.X + 392;
+            int dx = r.X + 420;
             using (var sb = new SolidBrush(Sub)) g.DrawString("LAST " + p.Recent.Count, fTiny, sb, dx, r.Y + 7);
             for (int i = 0; i < p.Recent.Count; i++)
                 using (var b = new SolidBrush(p.Recent[i] ? Win : Red)) g.FillEllipse(b, dx + 46 + i * 11, r.Y + 11, 8, 8);
@@ -334,15 +465,43 @@ namespace LolScout
                 using (var kb = new SolidBrush(kda >= 3 ? Win : kda >= 2 ? Txt : Red)) g.DrawString(string.Format(Inv, "{0:0.00} KDA", kda), fRank, kb, dx + 104, r.Y + 32);
             }
             else using (var sb = new SolidBrush(Sub)) g.DrawString("no recent games", fSmall, sb, dx, r.Y + 31);
+            // tags (DUO / OTP / NEW / HOT / TILT)
+            var tags = p.Tags();
+            for (int i = 0; i < tags.Count; i++)
+            {
+                var chip = new Rectangle(r.X + r.Width - 54, r.Y + 7 + i * 23, 46, 18);
+                using (var path = Round(chip, 8)) using (var b = new SolidBrush(TagColor(tags[i], p.DuoGroup))) g.FillPath(b, path);
+                var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
+                using (var b = new SolidBrush(Color.FromArgb(20, 20, 24))) g.DrawString(tags[i], fTiny, b, chip, sf);
+            }
+        }
+        static Color TagColor(string tag, int duo)
+        {
+            switch (tag)
+            {
+                case "DUO":
+                    Color[] duoColors = { Color.FromArgb(250, 204, 21), Color.FromArgb(56, 214, 230), Color.FromArgb(244, 114, 182), Color.FromArgb(163, 230, 53) };
+                    return duoColors[(Math.Max(1, duo) - 1) % duoColors.Length];
+                case "OTP": return Color.FromArgb(192, 132, 252);
+                case "NEW": return Color.FromArgb(251, 146, 60);
+                case "HOT": return Color.FromArgb(255, 99, 71);
+                case "TILT": return Color.FromArgb(125, 190, 255);
+                default: return Color.Gray;
+            }
         }
     }
 
     class HotkeyWindow : NativeWindow
     {
-        [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
+        [DllImport("user32.dll", SetLastError = true)] static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
         public Action Pressed;
-        public HotkeyWindow() { CreateHandle(new CreateParams()); RegisterHotKey(Handle, 1, 0x2 | 0x4 | 0x4000, 0x20); } // Ctrl+Shift+Space
-        protected override void WndProc(ref Message m) { if (m.Msg == 0x0312 && Pressed != null) Pressed(); base.WndProc(ref m); }
+        public HotkeyWindow()
+        {
+            CreateHandle(new CreateParams());
+            bool ok = RegisterHotKey(Handle, 1, 0x2 | 0x4 | 0x4000, 0x20); // Ctrl+Shift+Space
+            Log.W("hotkey Ctrl+Shift+Space registered: " + ok + (ok ? "" : " (error " + Marshal.GetLastWin32Error() + ")"));
+        }
+        protected override void WndProc(ref Message m) { if (m.Msg == 0x0312) { Log.W("hotkey pressed"); if (Pressed != null) Pressed(); } base.WndProc(ref m); }
     }
 
     class App : ApplicationContext
@@ -375,8 +534,9 @@ namespace LolScout
 
         public void Toggle()
         {
+            Log.W("toggle: visible=" + form.Visible + " players=" + form.Players.Count);
             if (form.Visible) form.Hide();
-            else if (form.Players.Count > 0) { form.Show(); form.Invalidate(); }
+            else if (form.Players.Count > 0) form.ShowOnTop();
             else tray.ShowBalloonTip(2500, "LoL Scout", "No game yet - I will pop up by myself on the loading screen.", ToolTipIcon.Info);
         }
 
@@ -403,7 +563,7 @@ namespace LolScout
                 ThreadPool.QueueUserWorkItem(delegate
                 {
                     double t = 0; double.TryParse(J.S(J.G(Lcu.Live("/liveclientdata/gamestats"), "gameTime")), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out t);
-                    if (t > 20) form.BeginInvoke((Action)delegate { autoHidden = true; form.Hide(); });
+                    if (t > 20) form.BeginInvoke((Action)delegate { autoHidden = true; form.Hide(); Log.W("auto-hidden (game started)"); });
                     busy = false;
                 });
             }
@@ -420,7 +580,7 @@ namespace LolScout
                 form.BeginInvoke((Action)delegate
                 {
                     current = gid; form.Players = players; form.Status = "loading players…";
-                    tray.Text = "LoL Scout - in game"; form.Show(); form.Invalidate();
+                    tray.Text = "LoL Scout - in game"; form.ShowOnTop(); Log.W("game found, " + players.Count + " players, overlay shown");
                 });
                 int left = players.Count;
                 using (var done = new ManualResetEvent(false))
@@ -437,6 +597,7 @@ namespace LolScout
                     }
                     done.WaitOne(60000);
                 }
+                Scout.FindDuos(players);
                 form.BeginInvoke((Action)delegate { form.Status = "ready"; form.Invalidate(); });
             }
             catch { }
@@ -458,6 +619,7 @@ namespace LolScout
             };
             if (args.Length == 2 && args[0] == "--render") { RenderTest(args[1]); return; }
             if (args.Length == 2 && args[0] == "--demo") { RenderDemo(args[1]); return; }
+            if (args.Length == 2 && args[0] == "--lastgame") { RenderLastGame(args[1]); return; }
             bool fresh;
             using (var m = new Mutex(true, "LolScout_single_instance", out fresh))
             {
@@ -480,10 +642,10 @@ namespace LolScout
             var rnd = new Random(7);
             object[][] rows = {
                 new object[]{"TopGapEnjoyer","EUW",164,"DIAMOND","IV",43,58,53}, new object[]{"JungleDiff","EUW",154,"EMERALD","I",76,112,98},
-                new object[]{"ZeriMain2026","EUW",221,"DIAMOND","III",12,40,31}, new object[]{"MidOrFeed","1337",42,"PLATINUM","II",55,33,37},
-                new object[]{"HookCity","SUP",12,"EMERALD","III",20,201,189}, new object[]{"QuinnHD","TOP",133,"MASTER","",112,150,121},
-                new object[]{"Perseverance","EUW",233,"DIAMOND","II",68,77,70}, new object[]{"AscendedKayle","EUW",10,"EMERALD","II",5,61,66},
-                new object[]{"ResetQueen","BLNK",55,"DIAMOND","IV",90,80,72}, new object[]{"BurnItAll","EUW",63,"","",0,0,0} };
+                new object[]{"MidOrFeed","1337",42,"PLATINUM","II",55,33,37}, new object[]{"ZeriMain2026","EUW",221,"DIAMOND","III",12,40,31},
+                new object[]{"Hanako","001",12,"DIAMOND","IV",43,58,53}, new object[]{"QuinnHD","TOP",133,"MASTER","",112,150,121},
+                new object[]{"Perseverance","EUW",233,"DIAMOND","II",68,77,70}, new object[]{"ResetQueen","BLNK",55,"DIAMOND","IV",90,80,72},
+                new object[]{"VoidHunter","EUW",145,"EMERALD","II",5,61,66}, new object[]{"BurnItAll","EUW",63,"","",0,0,0} };
             var players = new List<Player>();
             for (int i = 0; i < 10; i++)
             {
@@ -496,14 +658,96 @@ namespace LolScout
                 for (int g = 0; g < 10; g++) p.Recent.Add(rnd.NextDouble() < 0.52);
                 p.Games = 20; p.K = 3 + rnd.NextDouble() * 6; p.D = 3 + rnd.NextDouble() * 4; p.A = 4 + rnd.NextDouble() * 10;
                 p.ChampGames = rnd.Next(0, 9); p.ChampWins = p.ChampGames == 0 ? 0 : rnd.Next(0, p.ChampGames + 1);
+                string[] pos = { "TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY" }; p.Position = pos[i % 5];
+                int[][] spells = { new[]{4,12}, new[]{4,11}, new[]{4,7}, new[]{4,14}, new[]{4,3}, new[]{4,12}, new[]{4,11}, new[]{4,12}, new[]{4,14}, new[]{4,1} };
+                p.Spell1 = spells[i][0]; p.Spell2 = spells[i][1]; Scout.SpellIcon(lcu, p.Spell1); Scout.SpellIcon(lcu, p.Spell2);
                 players.Add(p);
             }
+            players[8].DuoGroup = players[9].DuoGroup = 1;               // enemy bot lane duo
+            players[3].ChampGames = 14; players[3].ChampWins = 9;           // an OTP
+            players[6].ChampGames = 0;                                       // first time on champ
+            players[8].Highlight = players[9].Highlight = true;              // your lane (you are the support)
+            players[4].Me = true; players[0].Me = false;
+            players[4].TodayW = 3; players[4].TodayL = 1;
             var f = new ScoutForm { Players = players, Status = "ready" };
             using (var bmp = new Bitmap(ScoutForm.W, ScoutForm.H))
             {
                 using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, ScoutForm.H);
                 bmp.Save(outFile, System.Drawing.Imaging.ImageFormat.Png);
             }
+            Console.WriteLine("rendered " + outFile);
+        }
+
+        static string PosFromTimeline(object tl)
+        {
+            string lane = J.S(J.G(tl, "lane")).ToUpper(), role = J.S(J.G(tl, "role")).ToUpper();
+            if (lane == "TOP") return "TOP";
+            if (lane == "JUNGLE") return "JUNGLE";
+            if (lane == "MIDDLE" || lane == "MID") return "MIDDLE";
+            if (lane == "BOTTOM" || lane == "BOT") return role.Contains("SUPPORT") ? "UTILITY" : "BOTTOM";
+            return "";
+        }
+
+        // Screenshot mode: rebuilds the overlay for your most recent game. Other players' names are hidden.
+        static void RenderLastGame(string outFile)
+        {
+            Console.WriteLine("step: open"); var lcu = Lcu.Open(); if (lcu == null) { Console.WriteLine("League client not running"); return; }
+            Console.WriteLine("step: champs"); Scout.LoadChamps(lcu);
+            Console.WriteLine("step: me " + Scout.Champs.Count + " champs, " + Scout.SpellPath.Count + " spells");
+            string myPuuid = J.S(J.G(lcu.Json("/lol-summoner/v1/current-summoner"), "puuid"));
+            var last = J.A(J.G(J.G(lcu.Json("/lol-match-history/v1/products/lol/" + myPuuid + "/matches?begIndex=0&endIndex=9"), "games"), "games"))
+                .Where(g => J.I(J.G(g, "gameDuration")) >= 300).OrderByDescending(g => J.L(J.G(g, "gameCreation"))).FirstOrDefault();
+            long gameId = J.L(J.G(last, "gameId"));
+            Console.WriteLine("step: detail " + gameId);
+            var detail = lcu.Json("/lol-match-history/v1/games/" + gameId);
+            var ids = J.A(J.G(detail, "participantIdentities"));
+            var parts = J.A(J.G(detail, "participants"));
+            Console.WriteLine("game " + gameId + " queue " + J.S(J.G(detail, "queueId")) + " participants " + parts.Length + " identities " + ids.Length);
+            if (parts.Length > 0) { Console.WriteLine("part keys: " + string.Join(",", ((Dictionary<string, object>)parts[0]).Keys)); Console.WriteLine("stats keys: " + string.Join(",", ((Dictionary<string, object>)J.G(parts[0], "stats")).Keys.Take(60))); Console.WriteLine("timeline: " + string.Join(",", ((Dictionary<string, object>)J.G(parts[0], "timeline")).Keys)); }
+            if (ids.Length > 0) Console.WriteLine("player keys: " + string.Join(",", ((Dictionary<string, object>)J.G(ids[0], "player")).Keys));
+            var players = new List<Player>();
+            foreach (var pa in parts)
+            {
+                int pid = J.I(J.G(pa, "participantId"));
+                var who = J.G(ids.FirstOrDefault(x => J.I(J.G(x, "participantId")) == pid), "player");
+                var p = new Player
+                {
+                    Puuid = J.S(J.G(who, "puuid")), Name = J.S(J.G(who, "gameName")), Tag = J.S(J.G(who, "tagLine")),
+                    ChampId = J.I(J.G(pa, "championId")), Team = J.I(J.G(pa, "teamId")) == 100 ? 0 : 1,
+                    Spell1 = J.I(J.G(pa, "spell1Id")), Spell2 = J.I(J.G(pa, "spell2Id")), Position = PosFromTimeline(J.G(pa, "timeline"))
+                };
+                p.Me = p.Puuid == myPuuid;
+                p.Champ = Scout.Champs.ContainsKey(p.ChampId) ? Scout.Champs[p.ChampId] : "";
+                players.Add(p);
+            }
+            // Old games don't store roles reliably: drop a team's roles unless they are 5 different ones
+            foreach (var team in players.GroupBy(p => p.Team))
+                if (team.Select(p => p.Position).Where(x => x != "").Distinct().Count() < 5) foreach (var p in team) p.Position = "";
+            var me = players.FirstOrDefault(p => p.Me); int myTeam = me != null ? me.Team : 0; string myLane = me != null ? Player.Lane(me.Position) : "";
+            foreach (var p in players) { p.Ally = p.Team == myTeam; p.Highlight = !p.Ally && myLane != "" && Player.Lane(p.Position) == myLane; }
+            string[] order = { "TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY" };
+            if (players.Any(p => p.Position != "")) players = players.OrderBy(p => p.Team).ThenBy(p => Array.IndexOf(order, p.Position)).ToList();
+            Console.WriteLine("step: fill");
+            var threads = players.Select(p => new Thread(() => Scout.Fill(lcu, p))).ToList();
+            threads.ForEach(t => t.Start()); threads.ForEach(t => t.Join());
+            Scout.FindDuos(players);
+            int n = 1;
+            foreach (var p in players) if (!p.Me) { n++; p.Name = "Player " + n; p.Tag = ""; }
+            Console.WriteLine("positions: " + string.Join(",", players.Select(p => p.Position)));
+            var f = new ScoutForm { Players = players, Status = "your last game" };
+            using (var bmp = new Bitmap(ScoutForm.W, ScoutForm.H))
+            {
+                using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, ScoutForm.H);
+                bmp.Save(outFile, System.Drawing.Imaging.ImageFormat.Png);
+            }
+            // probes for upcoming features
+            var items = J.A(lcu.Json("/lol-game-data/assets/v1/items.json"));
+            if (items.Length > 0) Console.WriteLine("item keys: " + string.Join(",", ((Dictionary<string, object>)items[0]).Keys) + "  count " + items.Length);
+            var ch = lcu.Json("/lol-game-data/assets/v1/champions/12.json");
+            Console.WriteLine("champ keys: " + (ch is Dictionary<string, object> ? string.Join(",", ((Dictionary<string, object>)ch).Keys) : "none") + " tactical: " + (J.G(ch, "tacticalInfo") is Dictionary<string, object> ? string.Join(";", ((Dictionary<string, object>)J.G(ch, "tacticalInfo")).Select(kv => kv.Key + "=" + kv.Value)) : "none") + " roles: " + string.Join(",", J.A(J.G(ch, "roles"))));
+            var meS = lcu.Json("/lol-summoner/v1/current-summoner");
+            var pic = lcu.Bytes("/lol-game-data/assets/v1/profile-icons/" + J.S(J.G(meS, "profileIconId")) + ".jpg");
+            Console.WriteLine("profile icon bytes: " + (pic == null ? 0 : pic.Length));
             Console.WriteLine("rendered " + outFile);
         }
 
