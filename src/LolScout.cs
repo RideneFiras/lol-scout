@@ -615,7 +615,8 @@ namespace LolScout
         public void Toggle()
         {
             Log.W("toggle: overlay=" + form.Visible + " players=" + form.Players.Count + " profile=" + (profile != null));
-            if (current != 0 && form.Players.Count > 0) { if (form.Visible) form.Hide(); else form.ShowOnTop(); return; }
+            // Once you show/hide it yourself, the automatic hide at game start stays out of the way.
+            if (current != 0 && form.Players.Count > 0) { autoHidden = true; if (form.Visible) form.Hide(); else form.ShowOnTop(); return; }
             if (profile != null) { profile.Close(); return; }
             OpenProfile();
         }
