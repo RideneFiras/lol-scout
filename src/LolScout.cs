@@ -635,6 +635,12 @@ namespace LolScout
                 Scout.LoadChamps(lcu);
                 long gid; var players = Scout.Collect(lcu, out gid);
                 if (players.Count == 0 || gid == 0) return;
+                // Arena (teams of 2, up to 16 players) doesn't fit a 5 vs 5 board: stay quiet instead of showing half the lobby.
+                if (players.Count > 10 || players.GroupBy(p => p.Team).Any(t => t.Count() > 5))
+                {
+                    form.BeginInvoke((Action)delegate { current = gid; tray.Text = "LoL Scout - Arena: overlay off"; Log.W("arena-style lobby (" + players.Count + " players), overlay skipped"); });
+                    return;
+                }
                 form.BeginInvoke((Action)delegate
                 {
                     current = gid; form.Players = players; form.Status = "loading players…";
@@ -680,7 +686,8 @@ namespace LolScout
             };
             if (args.Length == 2 && args[0] == "--render") { RenderTest(args[1]); return; }
             if (args.Length == 2 && args[0] == "--demo") { RenderDemo(args[1]); return; }
-            if (args.Length == 2 && args[0] == "--lastgame") { RenderLastGame(args[1]); return; }
+            if (args.Length == 2 && args[0] == "--lastgame") { RenderLastGame(args[1], -1); return; }
+            if (args.Length == 3 && args[0] == "--lastgame") { RenderLastGame(args[1], int.Parse(args[2])); return; } // e.g. 450 = your last ARAM
             if (args.Length == 3 && args[0] == "--profile")
             {
                 var lcu = Lcu.Open(); if (lcu == null) return;
@@ -758,14 +765,14 @@ namespace LolScout
         }
 
         // Screenshot mode: rebuilds the overlay for your most recent game. Other players' names are hidden.
-        static void RenderLastGame(string outFile)
+        static void RenderLastGame(string outFile, int queue)
         {
             Console.WriteLine("step: open"); var lcu = Lcu.Open(); if (lcu == null) { Console.WriteLine("League client not running"); return; }
             Console.WriteLine("step: champs"); Scout.LoadChamps(lcu);
             Console.WriteLine("step: me " + Scout.Champs.Count + " champs, " + Scout.SpellPath.Count + " spells");
             string myPuuid = J.S(J.G(lcu.Json("/lol-summoner/v1/current-summoner"), "puuid"));
-            var last = J.A(J.G(J.G(lcu.Json("/lol-match-history/v1/products/lol/" + myPuuid + "/matches?begIndex=0&endIndex=9"), "games"), "games"))
-                .Where(g => J.I(J.G(g, "gameDuration")) >= 300).OrderByDescending(g => J.L(J.G(g, "gameCreation"))).FirstOrDefault();
+            var last = J.A(J.G(J.G(lcu.Json("/lol-match-history/v1/products/lol/" + myPuuid + "/matches?begIndex=0&endIndex=49"), "games"), "games"))
+                .Where(g => J.I(J.G(g, "gameDuration")) >= 300 && (queue < 0 || J.I(J.G(g, "queueId")) == queue)).OrderByDescending(g => J.L(J.G(g, "gameCreation"))).FirstOrDefault();
             long gameId = J.L(J.G(last, "gameId"));
             Console.WriteLine("step: detail " + gameId);
             var detail = lcu.Json("/lol-match-history/v1/games/" + gameId);
