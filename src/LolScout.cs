@@ -325,7 +325,13 @@ namespace LolScout
             Location = new Point(wa.Left + (wa.Width - W) / 2, wa.Top + 30);
             Click += delegate { Hide(); };
             Text = "LoL Scout";
+            // League's borderless window puts itself back on top when it redraws or regains focus.
+            // While the overlay is open, keep pushing it above (no focus change, no click-through, cheap).
+            keepTop = new System.Windows.Forms.Timer { Interval = 400 };
+            keepTop.Tick += delegate { if (Visible) SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); };
+            VisibleChanged += delegate { if (Visible) keepTop.Start(); else keepTop.Stop(); };
         }
+        readonly System.Windows.Forms.Timer keepTop;
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
         // Borderless games can be "topmost" themselves, so push the overlay above them every time it is shown.
         public void ShowOnTop()
