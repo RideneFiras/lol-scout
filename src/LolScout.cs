@@ -88,9 +88,11 @@ namespace LolScout
         public string Position = "";              // TOP / JUNGLE / MIDDLE / BOTTOM / UTILITY (when the client knows it)
         public int Spell1, Spell2;                // summoner spell ids
         public HashSet<long> GameIds = new HashSet<long>();
+        public Dictionary<long, int> GameTeam = new Dictionary<long, int>();   // gameId -> their team in that game
         public int DuoGroup;                      // >0 = played several recent games with someone in this lobby
         public int TodayW, TodayL;
         public bool Highlight;                    // enemy in your lane
+        public List<int> ChampItems = new List<int>(), AllItems = new List<int>();   // items from recent games (for build advice)
 
         public List<string> Tags()
         {
@@ -216,8 +218,9 @@ namespace LolScout
             return list;
         }
 
-        // Players who share 2+ of their last 20 games and are on the same team = probably a duo.
-        public static void FindDuos(List<Player> players)
+        // Players on the same team now who were also on the same team in 2+ of their last 20 games = probably a duo.
+        // (Being matched together by chance happens, being on the same side twice by chance is rare.)
+        public static void FindDuos(List<Player> players, long ignoreGame = 0)
         {
             int group = 0;
             for (int i = 0; i < players.Count; i++)
@@ -225,7 +228,8 @@ namespace LolScout
                 {
                     var a = players[i]; var b = players[j];
                     if (a.Team != b.Team || a.GameIds.Count == 0 || b.GameIds.Count == 0) continue;
-                    if (a.GameIds.Count(id => b.GameIds.Contains(id)) < 2) continue;
+                    int together = a.GameTeam.Count(kv => kv.Key != ignoreGame && b.GameTeam.ContainsKey(kv.Key) && b.GameTeam[kv.Key] == kv.Value && kv.Value != 0);
+                    if (together < 2) continue;
                     if (a.DuoGroup == 0 && b.DuoGroup == 0) { group++; a.DuoGroup = b.DuoGroup = group; }
                     else if (a.DuoGroup == 0) a.DuoGroup = b.DuoGroup;
                     else if (b.DuoGroup == 0) b.DuoGroup = a.DuoGroup;
@@ -278,13 +282,16 @@ namespace LolScout
                 {
                     if (J.I(J.G(g, "gameDuration")) < 300) continue; // skip remakes
                     p.GameIds.Add(J.L(J.G(g, "gameId")));
+                    p.GameTeam[J.L(J.G(g, "gameId"))] = J.I(J.G(J.A(J.G(g, "participants")).FirstOrDefault(), "teamId"));
                     var part = J.A(J.G(g, "participants")).FirstOrDefault();
                     var st = J.G(part, "stats");
                     bool win = J.S(J.G(st, "win")) == "True";
                     if (p.Recent.Count < 10) p.Recent.Add(win);
                     p.Games++;
                     k += J.I(J.G(st, "kills")); d += J.I(J.G(st, "deaths")); a += J.I(J.G(st, "assists"));
-                    if (J.I(J.G(part, "championId")) == p.ChampId) { p.ChampGames++; if (win) p.ChampWins++; }
+                    bool sameChamp = J.I(J.G(part, "championId")) == p.ChampId;
+                    if (sameChamp) { p.ChampGames++; if (win) p.ChampWins++; }
+                    for (int it = 0; it < 6; it++) { int item = J.I(J.G(st, "item" + it)); if (item > 0) { p.AllItems.Add(item); if (sameChamp) p.ChampItems.Add(item); } }
                     var day = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(J.L(J.G(g, "gameCreation"))).ToLocalTime().Date;
                     if (day == DateTime.Today) { if (win) p.TodayW++; else p.TodayL++; }
                 }
@@ -305,7 +312,8 @@ namespace LolScout
         static readonly Color Blue = Color.FromArgb(83, 131, 232), Red = Color.FromArgb(232, 64, 87), Win = Color.FromArgb(46, 204, 113);
         readonly Font fName = new Font("Segoe UI Semibold", 14f, GraphicsUnit.Pixel), fSmall = new Font("Segoe UI", 11.5f, GraphicsUnit.Pixel), fTiny = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel),
             fHead = new Font("Segoe UI Black", 13.5f, GraphicsUnit.Pixel), fRank = new Font("Segoe UI", 11f, FontStyle.Bold, GraphicsUnit.Pixel);
-        public const int W = 1320, H = 44 + 5 * 62 + 12 + 16;
+        public const int W = 1320, H = 44 + 5 * 62 + 12 + 16 + 60;
+        public BuildPlan Build;
         static readonly System.Globalization.CultureInfo Inv = System.Globalization.CultureInfo.InvariantCulture;
 
         public ScoutForm()
@@ -370,10 +378,44 @@ namespace LolScout
             var me = Players.FirstOrDefault(p => p.Me);
             string today = (me != null && me.Loaded && me.TodayW + me.TodayL > 0) ? "  ·  Your day: " + me.TodayW + "W " + me.TodayL + "L" : "";
             using (var b = new SolidBrush(Sub)) g.DrawString("LoL Scout  ·  " + Status + today + "  ·  Ctrl+Shift+Space show/hide  ·  click to close", fTiny, b, Pad, h - 18);
+            DrawBuild(g, new Rectangle(Pad, HeadH + 5 * RowH, w - Pad * 2, 52));
             for (int i = 0; i < 5; i++)
             {
                 if (i < allies.Count) DrawRow(g, new Rectangle(Pad, HeadH + i * RowH, cw, RowH - 6), allies[i], Blue);
                 if (i < enemies.Count) DrawRow(g, new Rectangle(Pad * 2 + cw, HeadH + i * RowH, cw, RowH - 6), enemies[i], Red);
+            }
+        }
+        void DrawBuild(Graphics g, Rectangle r, BuildPlan b0 = null)
+        {
+            var b = Build; if (b == null || (b.Core.Count == 0 && b.Next.Count == 0)) return;
+            using (var path = Round(r, 8)) using (var br = new SolidBrush(Card)) g.FillPath(br, path);
+            using (var br = new SolidBrush(Color.FromArgb(255, 150, 50))) g.FillRectangle(br, r.X, r.Y + 10, 3, r.Height - 20);
+            using (var sb = new SolidBrush(Sub)) { g.DrawString("BUILD", fTiny, sb, r.X + 12, r.Y + 8); g.DrawString(b.Champ, fSmall, sb, r.X + 12, r.Y + 24); }
+            int x = r.X + 92;
+            if (b.Core.Count > 0)
+            {
+                using (var sb = new SolidBrush(Sub)) g.DrawString("YOUR CORE", fTiny, sb, x, r.Y + 2);
+                foreach (var id in b.Core) { DrawItem(g, b, id, x, r.Y + 17); x += 36; }
+                using (var sb = new SolidBrush(Sub)) g.DrawString("→", fHead, sb, x + 4, r.Y + 20);
+                x += 30;
+            }
+            using (var sb = new SolidBrush(Sub)) g.DrawString("SUGGESTED FOR THIS GAME   " + b.Summary, fTiny, sb, x, r.Y + 2);
+            foreach (var n in b.Next)
+            {
+                DrawItem(g, b, n.Item, x, r.Y + 17);
+                using (var tb = new SolidBrush(Txt)) g.DrawString(n.Name, fRank, tb, new RectangleF(x + 36, r.Y + 17, 270, 16), new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap });
+                using (var sb = new SolidBrush(Win)) g.DrawString(n.Reason, fTiny, sb, new RectangleF(x + 36, r.Y + 33, 270, 16), new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap });
+                x += 310;
+            }
+        }
+        void DrawItem(Graphics g, BuildPlan b, int id, int x, int y)
+        {
+            Image img; b.Icons.TryGetValue(id, out img);
+            var ir = new Rectangle(x, y, 32, 32);
+            using (var clip = Round(ir, 6))
+            {
+                if (img != null) { var st = g.Save(); g.SetClip(clip); g.DrawImage(img, ir); g.Restore(st); }
+                else using (var br = new SolidBrush(Color.FromArgb(40, 44, 56))) g.FillPath(br, clip);
             }
         }
         void DrawHeader(Graphics g, int x, string title, Color c, List<Player> team)
@@ -524,6 +566,7 @@ namespace LolScout
             }
             var menu = new ContextMenuStrip();
             menu.Items.Add("Show / hide   (Ctrl+Shift+Space)", null, delegate { Toggle(); });
+            menu.Items.Add("My profile && recent games", null, delegate { if (profile == null) OpenProfile(); else profile.Activate(); });
             menu.Items.Add("Exit LoL Scout", null, delegate { tray.Visible = false; Application.Exit(); });
             tray = new NotifyIcon { Icon = Icon.FromHandle(bmp.GetHicon()), Text = "LoL Scout - waiting for a game", Visible = true, ContextMenuStrip = menu };
             tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Toggle(); };
@@ -532,12 +575,26 @@ namespace LolScout
             timer.Start();
         }
 
+        ProfileForm profile;
+
+        // In a game: show/hide the overlay. Outside a game: open/close the profile browser.
         public void Toggle()
         {
-            Log.W("toggle: visible=" + form.Visible + " players=" + form.Players.Count);
-            if (form.Visible) form.Hide();
-            else if (form.Players.Count > 0) form.ShowOnTop();
-            else tray.ShowBalloonTip(2500, "LoL Scout", "No game yet - I will pop up by myself on the loading screen.", ToolTipIcon.Info);
+            Log.W("toggle: overlay=" + form.Visible + " players=" + form.Players.Count + " profile=" + (profile != null));
+            if (current != 0 && form.Players.Count > 0) { if (form.Visible) form.Hide(); else form.ShowOnTop(); return; }
+            if (profile != null) { profile.Close(); return; }
+            OpenProfile();
+        }
+
+        void OpenProfile()
+        {
+            var lcu = Lcu.Open();
+            if (lcu == null) { tray.ShowBalloonTip(2500, "LoL Scout", "Open the League client first.", ToolTipIcon.Info); return; }
+            string me = J.S(J.G(lcu.Json("/lol-summoner/v1/current-summoner"), "puuid"));
+            if (me == "") { tray.ShowBalloonTip(2500, "LoL Scout", "League client is still starting - try again in a few seconds.", ToolTipIcon.Info); return; }
+            profile = new ProfileForm(lcu, me);
+            profile.FormClosed += delegate { profile.Dispose(); profile = null; Assets.Clear(); GC.Collect(); };
+            profile.Show(); profile.Activate();
         }
 
         void Tick()
@@ -551,6 +608,7 @@ namespace LolScout
                     current = 0; autoHidden = false; form.Hide();
                     foreach (var p in form.Players) if (p.Icon != null) p.Icon.Dispose();
                     form.Players = new List<Player>(); tray.Text = "LoL Scout - waiting for a game";
+                    if (form.Build != null) { form.Build.Dispose(); form.Build = null; }
                     GC.Collect();
                 }
                 return;
@@ -598,6 +656,9 @@ namespace LolScout
                     done.WaitOne(60000);
                 }
                 Scout.FindDuos(players);
+                BuildPlan plan = null;
+                try { plan = BuildAdvisor.Suggest(lcu, players); } catch { }
+                form.BeginInvoke((Action)delegate { form.Build = plan; form.Invalidate(); });
                 form.BeginInvoke((Action)delegate { form.Status = "ready"; form.Invalidate(); });
             }
             catch { }
@@ -620,6 +681,12 @@ namespace LolScout
             if (args.Length == 2 && args[0] == "--render") { RenderTest(args[1]); return; }
             if (args.Length == 2 && args[0] == "--demo") { RenderDemo(args[1]); return; }
             if (args.Length == 2 && args[0] == "--lastgame") { RenderLastGame(args[1]); return; }
+            if (args.Length == 3 && args[0] == "--profile")
+            {
+                var lcu = Lcu.Open(); if (lcu == null) return;
+                ProfileForm.RenderShots(lcu, J.S(J.G(lcu.Json("/lol-summoner/v1/current-summoner"), "puuid")), args[1], args[2]);
+                return;
+            }
             bool fresh;
             using (var m = new Mutex(true, "LolScout_single_instance", out fresh))
             {
@@ -669,7 +736,9 @@ namespace LolScout
             players[8].Highlight = players[9].Highlight = true;              // your lane (you are the support)
             players[4].Me = true; players[0].Me = false;
             players[4].TodayW = 3; players[4].TodayL = 1;
-            var f = new ScoutForm { Players = players, Status = "ready" };
+            var real = new Player { Puuid = J.S(J.G(lcu.Json("/lol-summoner/v1/current-summoner"), "puuid")), ChampId = 12 }; Scout.Fill(lcu, real);
+            players[4].ChampItems = real.ChampItems; players[4].AllItems = real.AllItems;
+            var f = new ScoutForm { Players = players, Status = "ready", Build = BuildAdvisor.Suggest(lcu, players) };
             using (var bmp = new Bitmap(ScoutForm.W, ScoutForm.H))
             {
                 using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, ScoutForm.H);
@@ -730,11 +799,12 @@ namespace LolScout
             Console.WriteLine("step: fill");
             var threads = players.Select(p => new Thread(() => Scout.Fill(lcu, p))).ToList();
             threads.ForEach(t => t.Start()); threads.ForEach(t => t.Join());
-            Scout.FindDuos(players);
+            Scout.FindDuos(players, gameId);
+            BuildPlan plan = BuildAdvisor.Suggest(lcu, players);
             int n = 1;
             foreach (var p in players) if (!p.Me) { n++; p.Name = "Player " + n; p.Tag = ""; }
             Console.WriteLine("positions: " + string.Join(",", players.Select(p => p.Position)));
-            var f = new ScoutForm { Players = players, Status = "your last game" };
+            var f = new ScoutForm { Players = players, Status = "your last game", Build = plan };
             using (var bmp = new Bitmap(ScoutForm.W, ScoutForm.H))
             {
                 using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, ScoutForm.H);

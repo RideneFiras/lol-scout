@@ -2,13 +2,13 @@
 
 # 🔍 LoL Scout
 
-**A tiny, no-install OP.GG-style overlay for League of Legends.**
-See every player's rank, win rate, recent form and KDA on the loading screen, without opening a browser, Overwolf or a 300 MB "companion app".
+**A tiny, no-install OP.GG-style overlay and profile browser for League of Legends.**
+Every player's rank, recent form, KDA, duo partners and a build for *this* game on the loading screen. Your profile and match history the rest of the time. No browser, no Overwolf, no 300 MB "companion app".
 
 ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white)
 ![C#](https://img.shields.io/badge/C%23-.NET%20Framework%204.8-512BD4?logo=dotnet&logoColor=white)
-![RAM](https://img.shields.io/badge/RAM-~28%20MB-2ecc71)
-![Size](https://img.shields.io/badge/exe-~30%20KB-2ecc71)
+![RAM](https://img.shields.io/badge/RAM-~30%20MB-2ecc71)
+![Size](https://img.shields.io/badge/exe-~80%20KB-2ecc71)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 ![LoL Scout - my last game](docs/last-game.png)
@@ -22,7 +22,7 @@ See every player's rank, win rate, recent form and KDA on the loading screen, wi
 I play League on an old laptop with 8 GB of RAM. OP.GG, Porofessor, Blitz and the rest are either a browser tab or an Electron/Overwolf app that eats hundreds of MB while the game is running. I only wanted to know **who is in my game**. So LoL Scout is:
 
 - **~28 MB of RAM, 0% CPU while waiting.** It checks once every 4 seconds whether a game is running. That's it.
-- **A single ~30 KB `.exe`**, built from one C# file with the compiler that already ships with Windows. No installer, no runtime to download, no account, no API key.
+- **A single ~80 KB `.exe`**, built from three C# files with the compiler that already ships with Windows. No installer, no runtime to download, no account, no API key.
 - **Fully local.** It only talks to your own League client on `127.0.0.1`. Nothing is sent anywhere else.
 
 ## Features
@@ -30,7 +30,7 @@ I play League on an old laptop with 8 GB of RAM. OP.GG, Porofessor, Blitz and th
 | | |
 |---|---|
 | 🪄 **Automatic** | Pops up on its own on the **loading screen** (right after champion select) and hides itself 20 seconds into the game |
-| ⌨️ **Hotkey** | `Ctrl + Shift + Space` shows/hides it at any time in game. Clicking the window also hides it |
+| ⌨️ **Hotkey** | `Ctrl + Shift + Space`: in game it shows/hides the overlay, outside a game it opens/closes the profile browser. The desktop icon and the tray icon do the same |
 | 🏆 **Rank** | Solo/Duo tier, division, LP, wins/losses and win rate (falls back to Flex if unranked in Solo) |
 | 📈 **Recent form** | Last 10 games as win/loss dots, plus average K / D / A and KDA over the last 20 games |
 | 🧙 **Champion experience** | How many recent games each player has on the champion they're playing, and their win rate on it |
@@ -42,7 +42,18 @@ I play League on an old laptop with 8 GB of RAM. OP.GG, Porofessor, Blitz and th
 | ✨ **Summoner spells** | Flash, Exhaust, Cleanse, Heal… next to every champion |
 | 🧭 **Roles** | TOP / JGL / MID / ADC / SUP, sorted in lane order when the client knows them |
 | 📅 **Your day** | Your wins and losses today, in the footer |
+| 🛡️ **Build for this game** | Keeps **your 2 usual core items** on that champion (learned from your games) and suggests 3 situational items for this lobby: armor vs AD, MR vs AP, anti-heal vs healers, attack-speed slows vs auto-attackers. Uses the client's item data, so it follows every patch |
+| 📜 **Profile browser** | Outside a game, the same hotkey opens your profile: rank, last-20 stats, top champions and recent games with items. Click a game to see all 10 players, click a player to open their profile |
 | 🫥 **Tray app** | Lives in the system tray as a small blue **S**. Left-click to toggle, right-click to exit |
+
+### Profile browser (outside of games)
+
+<p>
+<img src="docs/profile.png" width="49%" alt="Profile and recent games"/>
+<img src="docs/game.png" width="49%" alt="Game details"/>
+</p>
+
+<sub>My profile and recent games, and a game opened from the list (other players' names hidden). Click any player to open their profile.</sub>
 
 ### Every feature at once (example lobby)
 
@@ -84,7 +95,8 @@ Live Client Data API (https://127.0.0.1:2999)  → fallback player list + game t
 Custom-drawn WinForms window (no WebView, no browser)
 ```
 
-- Player lookups run in parallel, so the whole lobby fills in a few seconds.
+- Player lookups run 3 at a time (Riot throttles bursts), so the whole lobby fills in a few seconds.
+- The profile browser only exists while it's open: closing it frees all its data and icons.
 - The window never steals focus from the game (`WS_EX_NOACTIVATE`) and isn't shown in the taskbar.
 - When the game ends, icons and data are released and it goes back to idle.
 
@@ -122,8 +134,8 @@ LoL Scout only **reads** information you can already see on the loading screen o
 
 - [x] Premade / duo detection
 - [x] Summoner spells, roles, lane highlight, HOT / TILT / OTP / NEW tags
-- [ ] Profile browser outside of games (your profile, recent games, click through to other players)
-- [ ] Build suggestions based on both team comps
+- [x] Profile browser outside of games (your profile, recent games, click through to other players)
+- [x] Build suggestions based on the enemy team comp
 - [ ] Main role and champion pool per player
 - [ ] Custom League install path
 - [ ] Settings for hotkey, position and opacity
