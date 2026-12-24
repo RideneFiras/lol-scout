@@ -546,17 +546,51 @@ namespace LolScout
         protected override void WndProc(ref Message m) { if (m.Msg == 0x0312) { Log.W("hotkey pressed"); if (Pressed != null) Pressed(); } base.WndProc(ref m); }
     }
 
+    // Backup for the hotkey: Windows (e.g. a Ctrl+Shift keyboard-layout switch) can swallow RegisterHotKey presses.
+    // A low-level keyboard hook only watches for Ctrl+Shift+Space; it never blocks or sends keys.
+    class KeyWatch
+    {
+        delegate IntPtr Proc(int code, IntPtr w, IntPtr l);
+        [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetWindowsHookEx(int id, Proc fn, IntPtr mod, uint thread);
+        [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+        [DllImport("kernel32.dll")] static extern IntPtr GetModuleHandle(string name);
+        readonly Proc proc; readonly IntPtr hook; public Action Pressed;
+        public KeyWatch()
+        {
+            proc = OnKey;
+            hook = SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, proc, GetModuleHandle(null), 0);
+            Log.W("key watch installed: " + (hook != IntPtr.Zero));
+        }
+        IntPtr OnKey(int code, IntPtr w, IntPtr l)
+        {
+            if (code >= 0 && (w.ToInt32() == 0x100 || w.ToInt32() == 0x104) && Marshal.ReadInt32(l) == 0x20
+                && GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x10) < 0 && Pressed != null)
+                Pressed();
+            return CallNextHookEx(hook, code, w, l);
+        }
+    }
+
     class App : ApplicationContext
     {
         readonly NotifyIcon tray; readonly System.Windows.Forms.Timer timer; readonly ScoutForm form; readonly HotkeyWindow hk;
         long current; volatile bool busy; bool autoHidden;
+        readonly KeyWatch kw; DateTime lastHot = DateTime.MinValue;
+
+        // Both the hotkey and the key watch may report the same press: count it once.
+        void HotkeyToggle()
+        {
+            if ((DateTime.Now - lastHot).TotalMilliseconds < 400) return;
+            lastHot = DateTime.Now; Toggle();
+        }
 
         public void UiToggle() { try { form.BeginInvoke((Action)Toggle); } catch { } }
 
         public App()
         {
             form = new ScoutForm(); var h = form.Handle;
-            hk = new HotkeyWindow { Pressed = Toggle };
+            hk = new HotkeyWindow { Pressed = HotkeyToggle };
+            kw = new KeyWatch { Pressed = () => form.BeginInvoke((Action)HotkeyToggle) };
             var bmp = new Bitmap(16, 16);
             using (var g = Graphics.FromImage(bmp))
             {
