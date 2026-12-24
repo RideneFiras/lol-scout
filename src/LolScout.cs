@@ -86,6 +86,7 @@ namespace LolScout
         public double K, D, A;
         public Image Icon;
         public string Position = "";              // TOP / JUNGLE / MIDDLE / BOTTOM / UTILITY (when the client knows it)
+        public long Cell = -1;                    // champ select slot
         public int Spell1, Spell2;                // summoner spell ids
         public HashSet<long> GameIds = new HashSet<long>();
         public Dictionary<long, int> GameTeam = new Dictionary<long, int>();   // gameId -> their team in that game
@@ -633,7 +634,7 @@ namespace LolScout
         {
             Log.W("toggle: overlay=" + form.Visible + " players=" + form.Players.Count + " profile=" + (profile != null));
             // Once you show/hide it yourself, the automatic hide at game start stays out of the way.
-            if (current != 0 && form.Players.Count > 0) { autoHidden = true; if (form.Visible) form.Hide(); else form.ShowOnTop(); return; }
+            if ((current != 0 || csActive) && form.Players.Count > 0) { autoHidden = true; if (form.Visible) form.Hide(); else form.ShowOnTop(); return; }
             if (profile != null) { profile.Close(); return; }
             OpenProfile();
         }
@@ -663,8 +664,10 @@ namespace LolScout
                     if (form.Build != null) { form.Build.Dispose(); form.Build = null; }
                     GC.Collect();
                 }
+                if (!busy) { busy = true; ThreadPool.QueueUserWorkItem(delegate { try { ChampSelect(); } catch { } finally { busy = false; } }); }
                 return;
             }
+            if (csActive) { csActive = false; } // the game took over from champ select
             if (current == 0 && !busy) { busy = true; ThreadPool.QueueUserWorkItem(delegate { Load(); }); return; }
             // Hide automatically once the match has actually started (after the loading screen).
             if (current != 0 && !autoHidden && form.Visible && !busy)
@@ -677,6 +680,75 @@ namespace LolScout
                     busy = false;
                 });
             }
+        }
+
+        // ---- Champion select: scout your own team before the game (Riot reveals enemies only at the loading screen) ----
+        volatile bool csActive;
+        void ChampSelect()
+        {
+            var lcu = Lcu.Open(); if (lcu == null) return;
+            string phase = J.S(lcu.Json("/lol-gameflow/v1/gameflow-phase"));
+            if (phase != "ChampSelect")
+            {
+                if (csActive)
+                {
+                    csActive = false;
+                    form.BeginInvoke((Action)delegate
+                    {
+                        if (current == 0) { form.Hide(); foreach (var p in form.Players) if (p.Icon != null) p.Icon.Dispose(); form.Players = new List<Player>(); tray.Text = "LoL Scout - waiting for a game"; }
+                    });
+                }
+                return;
+            }
+            var s = lcu.Json("/lol-champ-select/v1/session");
+            long myCell = J.L(J.G(s, "localPlayerCellId"));
+            var team = J.A(J.G(s, "myTeam"));
+            if (csActive)
+            {
+                // Picks change during champ select: refresh champion and icon for anyone who changed.
+                bool changed = false;
+                foreach (var e in team)
+                {
+                    int champ = J.I(J.G(e, "championId")); if (champ == 0) champ = J.I(J.G(e, "championPickIntent"));
+                    var p = form.Players.FirstOrDefault(x => x.Cell == J.L(J.G(e, "cellId")));
+                    if (p == null || champ == 0 || champ == p.ChampId) continue;
+                    p.ChampId = champ; p.Champ = Scout.Champs.ContainsKey(champ) ? Scout.Champs[champ] : "";
+                    var b = lcu.Bytes("/lol-game-data/assets/v1/champion-icons/" + champ + ".png");
+                    if (b != null) using (var ms = new MemoryStream(b)) using (var img = Image.FromStream(ms)) { var old = p.Icon; p.Icon = new Bitmap(img, 48, 48); if (old != null) old.Dispose(); }
+                    p.ChampGames = 0; p.ChampWins = 0; changed = true; // champ stats come back with the next fill
+                }
+                if (changed) form.BeginInvoke((Action)delegate { form.Invalidate(); });
+                return;
+            }
+            if (team.Length == 0) return;
+            Scout.LoadChamps(lcu);
+            var list = new List<Player>();
+            foreach (var e in team)
+            {
+                var p = new Player { Team = 0, Ally = true, Puuid = J.S(J.G(e, "puuid")), Cell = J.L(J.G(e, "cellId")),
+                    Name = J.S(J.G(e, "gameName")), Tag = J.S(J.G(e, "tagLine")),
+                    Spell1 = J.I(J.G(e, "spell1Id")), Spell2 = J.I(J.G(e, "spell2Id")) };
+                p.ChampId = J.I(J.G(e, "championId")); if (p.ChampId == 0) p.ChampId = J.I(J.G(e, "championPickIntent"));
+                p.Champ = Scout.Champs.ContainsKey(p.ChampId) ? Scout.Champs[p.ChampId] : "";
+                p.Position = J.S(J.G(e, "assignedPosition")).ToUpper(); if (p.Position == "NONE") p.Position = "";
+                p.Me = p.Cell == myCell;
+                list.Add(p);
+            }
+            string[] order = { "TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY" };
+            if (list.All(p => p.Position != "")) list = list.OrderBy(p => Array.IndexOf(order, p.Position)).ToList();
+            csActive = true; autoHidden = false;
+            bool hidden = list.All(p => p.Puuid == "");
+            form.BeginInvoke((Action)delegate
+            {
+                form.Players = list; form.Build = null;
+                form.Status = hidden ? "champ select · Riot hides names in this queue until the loading screen" : "champ select · enemies appear at the loading screen";
+                tray.Text = "LoL Scout - champ select"; form.ShowOnTop(); Log.W("champ select, " + list.Count + " teammates" + (hidden ? " (names hidden)" : ""));
+            });
+            if (hidden) return;
+            var jobs = list.Select(p => new Thread(() => { Scout.Fill(lcu, p); try { form.BeginInvoke((Action)delegate { form.Invalidate(); }); } catch { } }) { IsBackground = true }).ToList();
+            jobs.ForEach(t => t.Start()); jobs.ForEach(t => t.Join(60000));
+            Scout.FindDuos(list);
+            form.BeginInvoke((Action)delegate { form.Invalidate(); });
         }
 
         void Load()
