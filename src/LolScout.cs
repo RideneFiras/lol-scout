@@ -87,6 +87,7 @@ namespace LolScout
         public Image Icon;
         public string Position = "";              // TOP / JUNGLE / MIDDLE / BOTTOM / UTILITY (when the client knows it)
         public long Cell = -1;                    // champ select slot
+        public bool Guessed;                      // role guessed by LoL Scout, not given by Riot
         public int Spell1, Spell2;                // summoner spell ids
         public HashSet<long> GameIds = new HashSet<long>();
         public Dictionary<long, int> GameTeam = new Dictionary<long, int>();   // gameId -> their team in that game
@@ -105,6 +106,21 @@ namespace LolScout
             else if (Recent.Count >= 3 && Recent.Take(3).All(x => !x)) t.Add("TILT");
             return t.Take(2).ToList();
         }
+        // One plain-language line about this player, for the lane card.
+        public string Insight()
+        {
+            var bits = new List<string>();
+            int streak = 0; bool sw = Recent.Count > 0 && Recent[0];
+            foreach (var r in Recent) { if (r == sw) streak++; else break; }
+            if (streak >= 3) bits.Add((sw ? "won" : "lost") + " last " + streak + " games");
+            string champ = Champ == "" ? "this champ" : Champ;
+            if (ChampGames >= 10) bits.Add("one-trick: " + ChampGames + " of last " + Games + " games on " + champ);
+            else if (ChampGames == 0 && Games >= 5 && ChampId > 0) bits.Add("hasn't played " + champ + " recently");
+            else if (ChampGames >= 3) bits.Add((100 * ChampWins / ChampGames) + "% on " + champ + " (" + ChampGames + " games)");
+            if (Games >= 5 && D > 0 && (K + A) / D >= 4) bits.Add("very clean KDA");
+            else if (Games >= 5 && D >= 7.5) bits.Add("dies a lot (" + D.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) + " per game)");
+            return bits.Count == 0 ? "nothing unusual in recent games" : string.Join("  ·  ", bits.Take(2));
+        }
         public static string Lane(string pos) { return (pos == "BOTTOM" || pos == "UTILITY") ? "BOT" : pos; }
         public static string RoleShort(string pos)
         {
@@ -115,6 +131,7 @@ namespace LolScout
     static class Scout
     {
         public static Dictionary<int, string> Champs = new Dictionary<int, string>();
+        public static Dictionary<int, string[]> ChampRoles = new Dictionary<int, string[]>();   // e.g. support, tank
         public static Dictionary<int, string> SpellPath = new Dictionary<int, string>();
         public static Dictionary<string, int> SpellByName = new Dictionary<string, int>();
         static readonly Dictionary<int, Image> spellIcons = new Dictionary<int, Image>();
@@ -141,7 +158,7 @@ namespace LolScout
             if (Champs.Count > 0) return;
             foreach (var c in J.A(lcu.Json("/lol-game-data/assets/v1/champion-summary.json")))
             {
-                int id = J.I(J.G(c, "id")); if (id > 0) Champs[id] = J.S(J.G(c, "name"));
+                int id = J.I(J.G(c, "id")); if (id > 0) { Champs[id] = J.S(J.G(c, "name")); ChampRoles[id] = J.A(J.G(c, "roles")).Select(J.S).ToArray(); }
             }
             foreach (var c in J.A(lcu.Json("/lol-game-data/assets/v1/summoner-spells.json")))
             {
@@ -204,6 +221,7 @@ namespace LolScout
                 }
                 if (gameId == 0 && list.Count > 0) gameId = 1;
             }
+            if (list.Any(p => p.Position != "")) foreach (var tm in list.GroupBy(p => p.Team).ToList()) GuessRoles(tm.ToList()); // never in ARAM: no roles there
             int myTeam = 0; string myLane = "";
             foreach (var p in list) if (p.Puuid != "" && p.Puuid == myPuuid) { p.Me = true; myTeam = p.Team; myLane = Player.Lane(p.Position); }
             foreach (var p in list)
@@ -217,6 +235,46 @@ namespace LolScout
             if (list.All(p => p.Position != ""))
                 list = list.OrderBy(p => p.Team).ThenBy(p => Array.IndexOf(order, p.Position)).ToList();
             return list;
+        }
+
+        // Riot often leaves enemy roles blank. Guess them from summoner spells and the champion's usual roles,
+        // trying every way to give the 5 players the 5 roles and keeping the most likely one.
+        public static void GuessRoles(List<Player> team)
+        {
+            if (team.Count != 5 || team.Select(p => p.Position).Where(x => x != "").Distinct().Count() == 5) return;
+            string[] roles = { "TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY" };
+            var score = new int[5, 5];
+            for (int i = 0; i < 5; i++)
+            {
+                var p = team[i]; string[] cr; ChampRoles.TryGetValue(p.ChampId, out cr); cr = cr ?? new string[0];
+                Func<int, bool> has = sp => p.Spell1 == sp || p.Spell2 == sp;
+                Action<string, int> add = (r, v) => score[i, Array.IndexOf(roles, r)] += v;
+                if (has(11)) add("JUNGLE", 20);                       // Smite
+                if (has(7)) add("BOTTOM", 4);                         // Heal
+                if (has(3)) add("UTILITY", 4);                        // Exhaust
+                if (has(12)) add("TOP", 4);                           // Teleport
+                if (has(14)) { add("MIDDLE", 1); add("UTILITY", 1); } // Ignite
+                if (has(21) || has(6)) add("MIDDLE", 2);              // Barrier, Ghost
+                foreach (var r in cr)
+                    switch (r)
+                    {
+                        case "support": add("UTILITY", 4); break;
+                        case "marksman": add("BOTTOM", 5); break;
+                        case "mage": add("MIDDLE", 3); add("UTILITY", 1); break;
+                        case "assassin": add("MIDDLE", 3); add("JUNGLE", 1); break;
+                        case "fighter": add("TOP", 3); add("JUNGLE", 1); break;
+                        case "tank": add("TOP", 2); add("UTILITY", 1); break;
+                    }
+            }
+            int[] best = null; int bestScore = int.MinValue; var perm = new[] { 0, 1, 2, 3, 4 };
+            Action<int> go = null;
+            go = k =>
+            {
+                if (k == 5) { int sc = 0; for (int i = 0; i < 5; i++) sc += score[i, perm[i]]; if (sc > bestScore) { bestScore = sc; best = (int[])perm.Clone(); } return; }
+                for (int j = k; j < 5; j++) { int t = perm[k]; perm[k] = perm[j]; perm[j] = t; go(k + 1); t = perm[k]; perm[k] = perm[j]; perm[j] = t; }
+            };
+            go(0);
+            for (int i = 0; i < 5; i++) { team[i].Position = roles[best[i]]; team[i].Guessed = true; }
         }
 
         // Players on the same team now who were also on the same team in 2+ of their last 20 games = probably a duo.
@@ -303,8 +361,50 @@ namespace LolScout
         }
     }
 
+    // Today's session: wins/losses, LP gained or lost since the first game of the day, and a break hint after 3 losses in a row.
+    static class Session
+    {
+        static readonly string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "LolScout", "session.txt");
+        static int Points(Player p)
+        {
+            string[] tiers = { "IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD", "DIAMOND" };
+            int t = Array.IndexOf(tiers, p.Tier);
+            if (t < 0) return p.Tier == "" ? -1 : 2800 + p.LP;                  // Master and above: LP keeps counting
+            int d = p.Div == "I" ? 3 : p.Div == "II" ? 2 : p.Div == "III" ? 1 : 0;
+            return t * 400 + d * 100 + p.LP;
+        }
+        public static string Text(Player me, out bool takeBreak)
+        {
+            takeBreak = false;
+            if (me == null || !me.Loaded) return "";
+            int lost = 0; foreach (var r in me.Recent) { if (!r) lost++; else break; }
+            takeBreak = me.TodayL >= 3 && lost >= 3;
+            string s = me.TodayW + me.TodayL > 0 ? "Today " + me.TodayW + "W " + me.TodayL + "L" : "First game today";
+            int now = Points(me);
+            if (now >= 0)
+            {
+                string day = DateTime.Today.ToString("yyyy-MM-dd"); int start = now;
+                try
+                {
+                    var old = File.Exists(file) ? File.ReadAllText(file).Split('|') : new string[0];
+                    if (old.Length == 2 && old[0] == day) start = int.Parse(old[1]);
+                    else { Directory.CreateDirectory(Path.GetDirectoryName(file)); File.WriteAllText(file, day + "|" + now); }
+                }
+                catch { }
+                int diff = now - start;
+                if (diff != 0) s += "  ·  " + (diff > 0 ? "+" : "") + diff + " LP";
+            }
+            if (takeBreak) s += "  ·  " + lost + " losses in a row: a short break helps";
+            return s;
+        }
+    }
+
     class ScoutForm : Form
     {
+        public string Session = ""; public bool BreakHint;
+        const int LaneH = 84;
+        bool HasLane { get { return Players.Any(p => p.Highlight && !p.Ally); } }
+        public int FullH { get { return H + (HasLane ? LaneH : 0); } }
         public List<Player> Players = new List<Player>();
         public string Status = "";
         const int RowH = 62, HeadH = 44, Pad = 12;
@@ -337,6 +437,7 @@ namespace LolScout
         // Borderless games can be "topmost" themselves, so push the overlay above them every time it is shown.
         public void ShowOnTop()
         {
+            if (Height != FullH) Height = FullH;
             if (!Visible) Show();
             SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040); // NOSIZE|NOMOVE|NOACTIVATE|SHOWWINDOW
             Invalidate();
@@ -384,14 +485,55 @@ namespace LolScout
             DrawHeader(g, Pad * 2 + cw, "ENEMY TEAM", Red, enemies);
             var me = Players.FirstOrDefault(p => p.Me);
             string today = (me != null && me.Loaded && me.TodayW + me.TodayL > 0) ? "  ·  Your day: " + me.TodayW + "W " + me.TodayL + "L" : "";
+            if (Session != "") today = "";
             using (var b = new SolidBrush(Sub)) g.DrawString("LoL Scout  ·  " + Status + today + "  ·  Ctrl+Shift+Space show/hide  ·  click to close", fTiny, b, Pad, h - 18);
-            DrawBuild(g, new Rectangle(Pad, HeadH + 5 * RowH, w - Pad * 2, 52));
+            // session bar, right side of your team's header
+            if (Session != "")
+            {
+                var sz = g.MeasureString(Session, fSmall);
+                using (var b = new SolidBrush(BreakHint ? Color.FromArgb(255, 150, 50) : Sub)) g.DrawString(Session, fSmall, b, Pad + cw - sz.Width, 16);
+            }
+            int laneY = HeadH + 5 * RowH;
+            if (HasLane)
+            {
+                var opp = enemies.Where(p => p.Highlight).Take(2).ToList();
+                for (int i = 0; i < opp.Count; i++) DrawLane(g, new Rectangle(Pad + i * (cw + Pad), laneY, cw, LaneH - 8), opp[i]);
+                laneY += LaneH;
+            }
+            DrawBuild(g, new Rectangle(Pad, laneY, w - Pad * 2, 52));
             for (int i = 0; i < 5; i++)
             {
                 if (i < allies.Count) DrawRow(g, new Rectangle(Pad, HeadH + i * RowH, cw, RowH - 6), allies[i], Blue);
                 if (i < enemies.Count) DrawRow(g, new Rectangle(Pad * 2 + cw, HeadH + i * RowH, cw, RowH - 6), enemies[i], Red);
             }
         }
+        // Bigger card for the enemy you lane against: who they are on this champ, in one glance.
+        void DrawLane(Graphics g, Rectangle r, Player p)
+        {
+            var accent = Color.FromArgb(255, 150, 50);
+            using (var path = Round(r, 10)) { using (var b = new SolidBrush(Card)) g.FillPath(b, path); using (var pen = new Pen(accent, 1.6f)) g.DrawPath(pen, path); }
+            var ir = new Rectangle(r.X + 12, r.Y + 10, 56, 56);
+            if (p.Icon != null) using (var clip = Round(ir, 12)) { var st = g.Save(); g.SetClip(clip); g.DrawImage(p.Icon, ir); g.Restore(st); }
+            int x = r.X + 82;
+            using (var ab = new SolidBrush(accent)) g.DrawString("YOUR LANE  ·  " + (Player.RoleShort(p.Position) != "" ? Player.RoleShort(p.Position) : "OPPONENT"), fTiny, ab, x, r.Y + 8);
+            using (var tb = new SolidBrush(Txt)) g.DrawString((p.Name == "" ? "?" : p.Name) + "  ·  " + p.Champ, fName, tb, x, r.Y + 22);
+            if (!p.Loaded) { using (var sb = new SolidBrush(Sub)) g.DrawString("loading…", fSmall, sb, x, r.Y + 46); return; }
+            using (var ib = new SolidBrush(Txt)) g.DrawString(p.Insight(), fSmall, ib, new RectangleF(x, r.Y + 46, r.Width - 230, 20), new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap });
+            // right: rank pill + champion win rate in big type
+            int rx = r.Right - 140;
+            var pill = new Rectangle(rx, r.Y + 10, 124, 20);
+            using (var path = Round(pill, 9)) using (var b = new SolidBrush(TierColor(p.Tier))) g.FillPath(b, path);
+            using (var b = new SolidBrush(p.Tier == "CHALLENGER" || p.Tier == "GOLD" ? Color.FromArgb(30, 24, 10) : Color.White))
+                g.DrawString(p.Tier == "" ? "UNRANKED" : p.Tier + (p.Div != "" ? " " + p.Div : ""), fRank, b, pill, new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center });
+            if (p.ChampGames > 0)
+            {
+                int pct = 100 * p.ChampWins / p.ChampGames;
+                using (var cb = new SolidBrush(pct >= 50 ? Win : Red)) g.DrawString(pct + "%", fHead, cb, rx, r.Y + 36);
+                using (var sb = new SolidBrush(Sub)) g.DrawString("on champ · " + p.ChampGames + "G", fTiny, sb, rx + 44, r.Y + 41);
+            }
+            else using (var sb = new SolidBrush(Sub)) g.DrawString("no games on champ", fTiny, sb, rx, r.Y + 41);
+        }
+
         void DrawBuild(Graphics g, Rectangle r, BuildPlan b0 = null)
         {
             var b = Build; if (b == null || (b.Core.Count == 0 && b.Next.Count == 0)) return;
@@ -468,7 +610,7 @@ namespace LolScout
                 float nw = Math.Min(nsz.Width, 120);
                 g.DrawString(nm, fName, tb, new RectangleF(nx, r.Y + 6, 120, 22), fmt);
                 if (p.Tag != "") g.DrawString("#" + p.Tag, fSmall, sb, new RectangleF(nx + nw + 2, r.Y + 8, 166 - nw - 2, 18), fmt);
-                string role = Player.RoleShort(p.Position);
+                string role = Player.RoleShort(p.Position) + (p.Guessed && p.Position != "" ? "?" : "");
                 string line2 = (role != "" ? role + " · " : "") + p.Champ;
                 g.DrawString(line2, fSmall, sb, nx, r.Y + 30);
                 if (p.ChampGames > 0)
@@ -660,7 +802,7 @@ namespace LolScout
                 {
                     current = 0; autoHidden = false; form.Hide();
                     foreach (var p in form.Players) if (p.Icon != null) p.Icon.Dispose();
-                    form.Players = new List<Player>(); tray.Text = "LoL Scout - waiting for a game";
+                    form.Players = new List<Player>(); form.Session = ""; form.BreakHint = false; tray.Text = "LoL Scout - waiting for a game";
                     if (form.Build != null) { form.Build.Dispose(); form.Build = null; }
                     GC.Collect();
                 }
@@ -695,7 +837,7 @@ namespace LolScout
                     csActive = false;
                     form.BeginInvoke((Action)delegate
                     {
-                        if (current == 0) { form.Hide(); foreach (var p in form.Players) if (p.Icon != null) p.Icon.Dispose(); form.Players = new List<Player>(); tray.Text = "LoL Scout - waiting for a game"; }
+                        if (current == 0) { form.Hide(); foreach (var p in form.Players) if (p.Icon != null) p.Icon.Dispose(); form.Players = new List<Player>(); form.Session = ""; form.BreakHint = false; tray.Text = "LoL Scout - waiting for a game"; }
                     });
                 }
                 return;
@@ -748,7 +890,8 @@ namespace LolScout
             var jobs = list.Select(p => new Thread(() => { Scout.Fill(lcu, p); try { form.BeginInvoke((Action)delegate { form.Invalidate(); }); } catch { } }) { IsBackground = true }).ToList();
             jobs.ForEach(t => t.Start()); jobs.ForEach(t => t.Join(60000));
             Scout.FindDuos(list);
-            form.BeginInvoke((Action)delegate { form.Invalidate(); });
+            bool brk2; string ses2 = Session.Text(list.FirstOrDefault(p => p.Me), out brk2);
+            form.BeginInvoke((Action)delegate { form.Session = ses2; form.BreakHint = brk2; form.Invalidate(); });
         }
 
         void Load()
@@ -788,7 +931,8 @@ namespace LolScout
                 Scout.FindDuos(players);
                 BuildPlan plan = null;
                 try { plan = BuildAdvisor.Suggest(lcu, players); } catch { }
-                form.BeginInvoke((Action)delegate { form.Build = plan; form.Invalidate(); });
+                bool brk; string ses = Session.Text(players.FirstOrDefault(p => p.Me), out brk);
+                form.BeginInvoke((Action)delegate { form.Build = plan; form.Session = ses; form.BreakHint = brk; form.Invalidate(); });
                 form.BeginInvoke((Action)delegate { form.Status = "ready"; form.Invalidate(); });
             }
             catch { }
@@ -870,9 +1014,9 @@ namespace LolScout
             var real = new Player { Puuid = J.S(J.G(lcu.Json("/lol-summoner/v1/current-summoner"), "puuid")), ChampId = 12 }; Scout.Fill(lcu, real);
             players[4].ChampItems = real.ChampItems; players[4].AllItems = real.AllItems;
             var f = new ScoutForm { Players = players, Status = "ready", Build = BuildAdvisor.Suggest(lcu, players) };
-            using (var bmp = new Bitmap(ScoutForm.W, ScoutForm.H))
+            using (var bmp = new Bitmap(ScoutForm.W, f.FullH))
             {
-                using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, ScoutForm.H);
+                using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, f.FullH);
                 bmp.Save(outFile, System.Drawing.Imaging.ImageFormat.Png);
             }
             Console.WriteLine("rendered " + outFile);
@@ -923,6 +1067,7 @@ namespace LolScout
             // Old games don't store roles reliably: drop a team's roles unless they are 5 different ones
             foreach (var team in players.GroupBy(p => p.Team))
                 if (team.Select(p => p.Position).Where(x => x != "").Distinct().Count() < 5) foreach (var p in team) p.Position = "";
+            if (players.Any(p => p.Position != "")) foreach (var team in players.GroupBy(p => p.Team).ToList()) Scout.GuessRoles(team.ToList());
             var me = players.FirstOrDefault(p => p.Me); int myTeam = me != null ? me.Team : 0; string myLane = me != null ? Player.Lane(me.Position) : "";
             foreach (var p in players) { p.Ally = p.Team == myTeam; p.Highlight = !p.Ally && myLane != "" && Player.Lane(p.Position) == myLane; }
             string[] order = { "TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY" };
@@ -936,9 +1081,10 @@ namespace LolScout
             foreach (var p in players) if (!p.Me) { n++; p.Name = "Player " + n; p.Tag = ""; }
             Console.WriteLine("positions: " + string.Join(",", players.Select(p => p.Position)));
             var f = new ScoutForm { Players = players, Status = "your last game", Build = plan };
-            using (var bmp = new Bitmap(ScoutForm.W, ScoutForm.H))
+            bool brk; f.Session = Session.Text(players.FirstOrDefault(p => p.Me), out brk); f.BreakHint = brk;
+            using (var bmp = new Bitmap(ScoutForm.W, f.FullH))
             {
-                using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, ScoutForm.H);
+                using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, f.FullH);
                 bmp.Save(outFile, System.Drawing.Imaging.ImageFormat.Png);
             }
             // probes for upcoming features
@@ -967,9 +1113,9 @@ namespace LolScout
                 Scout.Fill(lcu, p); players.Add(p);
             }
             var f = new ScoutForm { Players = players, Status = "ready" };
-            using (var bmp = new Bitmap(ScoutForm.W, ScoutForm.H))
+            using (var bmp = new Bitmap(ScoutForm.W, f.FullH))
             {
-                using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, ScoutForm.H);
+                using (var g = Graphics.FromImage(bmp)) f.Render(g, ScoutForm.W, f.FullH);
                 bmp.Save(outFile, System.Drawing.Imaging.ImageFormat.Png);
             }
             Console.WriteLine("rendered " + outFile);
