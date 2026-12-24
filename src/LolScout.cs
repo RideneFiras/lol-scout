@@ -567,7 +567,18 @@ namespace LolScout
             proc = OnKey;
             hook = SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, proc, GetModuleHandle(null), 0);
             Log.W("key watch installed: " + (hook != IntPtr.Zero));
+            // Inside a match League keeps keyboard input to itself, so neither the hotkey nor the hook hears it.
+            // The keyboard *state* is still readable: poll it every 40 ms and react when Space goes down with Ctrl+Shift held.
+            poll = new System.Windows.Forms.Timer { Interval = 40 };
+            poll.Tick += delegate
+            {
+                bool down = GetAsyncKeyState(0x20) < 0 && GetAsyncKeyState(0x11) < 0 && GetAsyncKeyState(0x10) < 0;
+                if (down && !wasDown && Pressed != null) { Log.W("hotkey seen by key-state poll"); Pressed(); }
+                wasDown = down;
+            };
+            poll.Start();
         }
+        readonly System.Windows.Forms.Timer poll; bool wasDown;
         IntPtr OnKey(int code, IntPtr w, IntPtr l)
         {
             if (code >= 0 && (w.ToInt32() == 0x100 || w.ToInt32() == 0x104) && Marshal.ReadInt32(l) == 0x20
