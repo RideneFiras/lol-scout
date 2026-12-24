@@ -70,6 +70,7 @@ namespace LolScout
     class Part
     {
         public string Puuid = "", Name = "", Tag = ""; public int Team, Champ, S1, S2, K, D, A, CS, Dmg; public bool Win, Me;
+        public string Tier = "", Rank = ""; // current rank (not the rank at the time of the game: Riot doesn't keep that)
         public int[] Items = new int[7];
     }
     class GameDetail
@@ -84,7 +85,7 @@ namespace LolScout
             switch (q)
             {
                 case 420: return "Ranked Solo"; case 440: return "Ranked Flex"; case 400: return "Normal Draft"; case 430: return "Normal Blind";
-                case 490: return "Quickplay"; case 480: return "Swiftplay"; case 450: return "ARAM"; case 1700: case 1710: return "Arena";
+                case 490: return "Quickplay"; case 480: return "Swiftplay"; case 450: return "ARAM"; case 2400: return "ARAM: Mayhem"; case 1700: case 1710: return "Arena";
                 case 900: case 1900: return "URF"; case 0: return "Custom"; default: return "Other mode";
             }
         }
@@ -151,6 +152,26 @@ namespace LolScout
                 g.Parts.Add(p);
             }
             return g;
+        }
+
+        // Short current rank like "D4 · 39 LP", "Master 120 LP" or "Unranked". Flex games show the flex rank.
+        static readonly Dictionary<string, string[]> rankCache = new Dictionary<string, string[]>();
+        public static void Rank(Lcu lcu, Part p, bool flex)
+        {
+            string key = p.Puuid + (flex ? "/flex" : "");
+            string[] c;
+            lock (rankCache) if (rankCache.TryGetValue(key, out c)) { p.Tier = c[0]; p.Rank = c[1]; return; }
+            var qm = J.G(lcu.Json("/lol-ranked/v1/ranked-stats/" + p.Puuid), "queueMap");
+            if (qm == null) return; // lookup failed: leave blank, may retry next time
+            var q = J.G(qm, flex ? "RANKED_FLEX_SR" : "RANKED_SOLO_5x5");
+            string tier = J.S(J.G(q, "tier")), div = J.S(J.G(q, "division")); int lp = J.I(J.G(q, "leaguePoints"));
+            if (tier == "NONE") tier = "";
+            string[] apex = { "MASTER", "GRANDMASTER", "CHALLENGER" };
+            string divNum = div == "I" ? "1" : div == "II" ? "2" : div == "III" ? "3" : div == "IV" ? "4" : "";
+            string txt = tier == "" ? "Unranked" : apex.Contains(tier) ? tier.Substring(0, 1) + tier.Substring(1).ToLower() + " " + lp + " LP" : tier.Substring(0, 1) + divNum + " · " + lp + " LP";
+            if (tier != "" && flex) txt += " flex";
+            p.Tier = tier; p.Rank = txt;
+            lock (rankCache) rankCache[key] = new[] { tier, txt };
         }
     }
 
@@ -220,6 +241,7 @@ namespace LolScout
                     Assets.Fetch(lcu, Assets.ChampPath(p.Champ), 34); Assets.Fetch(lcu, Assets.SpellIcon(p.S1), 16); Assets.Fetch(lcu, Assets.SpellIcon(p.S2), 16);
                     foreach (var it in p.Items) if (it > 0) Assets.Fetch(lcu, Assets.ItemIcon(it), 24);
                 }
+                foreach (var p in gm.Parts) if (p.Puuid != "") Data.Rank(lcu, p, gm.Queue == 440);
                 // hide other players' names in the screenshot
                 int n = 1; foreach (var p in gm.Parts) if (!p.Me) { n++; p.Name = "Player " + n; p.Tag = "•••"; }
                 f.back.Push(() => { }); f.game = gm; f.mouse = new Point(-1, -1);
@@ -286,6 +308,20 @@ namespace LolScout
                 }
                 catch { }
                 SafeInvoke(() => { if (g != null && g.Parts.Count > 0) { games[id] = g; game = g; loading = ""; } else loading = "Couldn't load this game."; Invalidate(); });
+                if (g == null) return;
+                // Ranks arrive one by one after the game is on screen (Riot throttles bursts: 3 at a time).
+                bool flex = g.Queue == 440;
+                using (var gate = new SemaphoreSlim(3))
+                {
+                    var jobs = g.Parts.Where(p => p.Puuid != "").Select(p => new Thread(() =>
+                    {
+                        gate.Wait();
+                        try { Data.Rank(lcu, p, flex); } catch { }
+                        finally { gate.Release(); }
+                        SafeInvoke(Invalidate);
+                    }) { IsBackground = true }).ToList();
+                    jobs.ForEach(t => t.Start()); jobs.ForEach(t => t.Join());
+                }
             });
         }
 
@@ -439,7 +475,10 @@ namespace LolScout
                     var nr = new Rectangle(rr.X + 70, rr.Y + 4, 230, 34);
                     bool h = Hovered(nr);
                     Txt2(g, p.Name, h ? fUnder : fName, h ? Blue : Txt, nr.X, nr.Y);
-                    Txt2(g, "#" + p.Tag + "   ·   " + (Scout.Champs.ContainsKey(p.Champ) ? Scout.Champs[p.Champ] : ""), fSmall, Sub, nr.X, nr.Y + 18);
+                    string line2 = "#" + p.Tag + "  ·  " + (Scout.Champs.ContainsKey(p.Champ) ? Scout.Champs[p.Champ] : "") + "  ·  ";
+                    Txt2(g, line2, fSmall, Sub, nr.X, nr.Y + 18);
+                    float rx = nr.X + g.MeasureString(line2, fSmall).Width - 4;
+                    Txt2(g, p.Rank != "" ? p.Rank : p.Puuid != "" ? "…" : "", fSmall, p.Tier != "" ? Color.FromArgb(Math.Min(255, TierColor(p.Tier).R + 50), Math.Min(255, TierColor(p.Tier).G + 50), Math.Min(255, TierColor(p.Tier).B + 50)) : Sub, rx, nr.Y + 18);
                     if (p.Puuid != "") { var pu = p.Puuid; Hit(nr, () => ShowProfile(pu, true)); }
                     Txt2(g, p.K + " / " + p.D + " / " + p.A, fBold, Txt, rr.X + 310, rr.Y + 6);
                     Txt2(g, string.Format(Inv, "{0:0.00}", (p.K + p.A) / Math.Max(1.0, p.D)), fSmall, Sub, rr.X + 310, rr.Y + 22);
