@@ -532,6 +532,12 @@ namespace LolScout
                 using (var sb = new SolidBrush(Sub)) g.DrawString("on champ · " + p.ChampGames + "G", fTiny, sb, rx + 44, r.Y + 41);
             }
             else using (var sb = new SolidBrush(Sub)) g.DrawString("no games on champ", fTiny, sb, rx, r.Y + 41);
+            if (p.Recent.Count > 0)
+            {
+                int rw = 100 * p.Recent.Count(won => won) / p.Recent.Count;
+                using (var sb = new SolidBrush(Sub)) g.DrawString("last " + p.Recent.Count + ":", fTiny, sb, rx - 110, r.Y + 41);
+                using (var wb = new SolidBrush(rw >= 50 ? Win : Red)) g.DrawString(rw + "% wins", fRank, wb, rx - 70, r.Y + 39);
+            }
         }
 
         void DrawBuild(Graphics g, Rectangle r, BuildPlan b0 = null)
@@ -646,7 +652,13 @@ namespace LolScout
             }
             // last 10 games + KDA
             int dx = r.X + 420;
-            using (var sb = new SolidBrush(Sub)) g.DrawString("LAST " + p.Recent.Count, fTiny, sb, dx, r.Y + 7);
+            // win rate over the last 10 games (Riot hides other players' season losses, so this is the honest number)
+            if (p.Recent.Count > 0)
+            {
+                int rw = 100 * p.Recent.Count(won => won) / p.Recent.Count;
+                using (var sb = new SolidBrush(Sub)) g.DrawString("L" + p.Recent.Count, fTiny, sb, dx, r.Y + 7);
+                using (var wb = new SolidBrush(rw >= 50 ? Win : Red)) g.DrawString(rw + "%", fTiny, wb, dx + 19, r.Y + 7);
+            }
             for (int i = 0; i < p.Recent.Count; i++)
                 using (var b = new SolidBrush(p.Recent[i] ? Win : Red)) g.FillEllipse(b, dx + 46 + i * 11, r.Y + 11, 8, 8);
             if (p.Games > 0)
